@@ -84,9 +84,28 @@ func TestQueuedHelloCopiesMakeOneSession(t *testing.T) {
 	j := helloJobFor(t, s)
 	s.handshake(j)
 	sid := s.hellos[j.key].sid
+	s.cfg.PrivateKey = nil // signing again would panic: a copy must not cost a handshake
 	s.handshake(j)
 	if len(s.sessions) != 1 || s.hellos[j.key].sid != sid {
 		t.Fatalf("%d sessions from copies of one hello", len(s.sessions))
+	}
+}
+
+func TestEndedSessionLeavesNewerHelloCached(t *testing.T) {
+	s := newIdleServer(t, 8)
+	j := helloJobFor(t, s)
+	s.handshake(j)
+	old := s.sessions[s.hellos[j.key].sid]
+	delete(s.hellos, j.key) // expired, as the sweep does after a minute
+	s.handshake(j)
+	newer := s.hellos[j.key]
+	s.forgetHelloLocked(old)
+	if s.hellos[j.key] != newer {
+		t.Fatal("ending the older session dropped the newer one's cached reply")
+	}
+	s.forgetHelloLocked(s.sessions[newer.sid])
+	if s.hellos[j.key] != nil {
+		t.Fatal("ended session's hello reply is still cached")
 	}
 }
 
