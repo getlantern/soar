@@ -21,7 +21,7 @@ wire format also regenerates the test vectors (section 10).
 A **client** carries TCP streams to a **server** through recursive DNS resolvers. The server is
 authoritative for a delegated **zone** (say `t.example.com`). The client writes data into query
 names under the zone; resolvers forward those queries to the server, and the server answers with
-data in TXT records (or AAAA records where TXT is refused).
+data in TXT records (or AAAA records where TXT is refused or silently dropped).
 
 - Each DNS query carries exactly one **upstream packet**. Each answer to a data query carries
   exactly one **downstream packet**, cryptographically bound to the query it answers.
@@ -557,7 +557,20 @@ None of this affects compatibility, but it's most of why Soar performs as it doe
   A size is kept only if its loss isn't significantly worse than the baseline's.
 - **The tail of a transfer is sent twice,** on different paths when there are any, so the last
   packet doesn't cost a timeout.
-- **AAAA fallback:** a path whose TXT queries are REFUSED switches to AAAA.
+- **AAAA fallback:** a path whose TXT queries are REFUSED switches to AAAA once the refusal is
+  trusted (no authenticated answer arrived by the deadline). Silent TXT drops are detected too: a
+  path counts consecutive TXT queries that time out with no answer at all and were sent since its
+  last authenticated answer; an authenticated TXT answer (timely or late) or a non-silent failure
+  resets the run and becomes the new cut-off. After `Config.TXTProbeAfter` such timeouts (default
+  4) it arms one AAAA probe, sent once the path has no query in flight and any previous probe's
+  backoff has passed. Before a session exists the probe is a hello carried in AAAA records and
+  authenticated by the server's signature; on an established session it is an empty sealed query
+  with hold 0 and a fresh packet number, authenticated like any data answer. Only an authenticated
+  answer that arrives before the probe's deadline switches the path to AAAA; forged, stale or late
+  answers don't, and a probe reply after its deadline is counted as a failed probe. A probe that
+  times out is an ordinary loss, and another probe is sent only after new TXT timeouts arm it and
+  an exponential backoff (5 s doubling to 60 s) has passed. Like REFUSED, the switch is one-way for
+  the life of the path; there is no automatic return to TXT.
 - **TCP/53 fallback:** a resolver whose UDP path never answers gets a TCP path.
 - **Hold:** the client asks for 500 ms. It keeps `2 + backlog` polls outstanding while it has
   streams open, and none when idle.

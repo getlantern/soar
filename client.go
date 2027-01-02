@@ -48,6 +48,11 @@ type Config struct {
 	// (an idle client sends nothing, and the reference server forgets a session after 2
 	// minutes of silence). Keep it below the server's idle timeout. Default 90s.
 	SessionIdle time.Duration
+	// TXTProbeAfter is how many consecutive TXT queries may time out without any answer at all
+	// before a path probes the same resolver with an AAAA query, to tell silent TXT filtering
+	// from ordinary packet loss. Only an authenticated AAAA answer switches the path to AAAA.
+	// Default 4.
+	TXTProbeAfter int
 	// TCP controls TCP/53 paths: "auto" (default) adds one for a resolver whose UDP path never
 	// answers, "on" adds one for every resolver up front, "only" uses TCP alone, "off" never
 	// (except for resolvers StreamOnly reports).
@@ -104,6 +109,9 @@ func (c *Config) setDefaults() {
 	if c.SessionIdle <= 0 {
 		c.SessionIdle = 90 * time.Second
 	}
+	if c.TXTProbeAfter <= 0 {
+		c.TXTProbeAfter = defaultTXTProbeAfter
+	}
 	c.MaxStreams = min(c.MaxStreams, maxStreamsCap)
 	if c.Logger == nil {
 		c.Logger = slog.New(slog.DiscardHandler)
@@ -135,6 +143,10 @@ const (
 	lateGrace     = 3 * time.Second
 	helloRetry    = time.Second
 	maxHelloPaths = 16
+
+	defaultTXTProbeAfter = 4
+	txtProbeBackoffMin   = 5 * time.Second
+	txtProbeBackoffMax   = 60 * time.Second
 )
 
 // Client tunnels streams through DNS.
@@ -170,7 +182,7 @@ type path struct {
 	// lateGrace later, unless a late answer meanwhile shows it's only slow.
 	doomed    time.Time
 	created   time.Time
-	qtype     uint16 // record type carrying answers: TXT, or AAAA where TXT is refused
+	qtype     uint16 // record type carrying answers: TXT, or AAAA where TXT is refused or silently dropped
 	srtt      time.Duration
 	rttvar    time.Duration
 	hasRTT    bool
@@ -184,6 +196,15 @@ type path struct {
 	consec    int
 	suspended time.Time
 	dead      bool
+
+	// Silent TXT-drop detection: a run of TXT queries that timed out with no answer at all, and
+	// the AAAA probe that tells silent filtering from ordinary loss.
+	lastTXTAnswer  time.Time // last authenticated TXT answer, timely or late
+	txtTimeouts    int
+	typeProbeDue   bool      // the run reached the threshold: send an AAAA probe
+	typeProbing    bool      // an AAAA probe is in flight
+	typeProbeFails int       // failed probes in a row, for backoff
+	typeProbeNext  time.Time // no AAAA probe before this
 
 	nameLen    int // current QNAME cap
 	probeFails int
@@ -234,6 +255,9 @@ type pendingQuery struct {
 	errRcode int  // an error answer arrived (-1: none); it may be forged, so we keep waiting
 	errTC    bool // that answer was truncated
 	class    int  // the answer-size class this query asked for
+
+	typeProbe bool   // an AAAA probe testing for silent TXT filtering
+	qtype     uint16 // QTYPE the query was sent with
 }
 
 type clientSession struct {
@@ -501,6 +525,7 @@ func (c *Client) run() {
 		c.checkLivenessLocked(now)
 		c.discoverLocked(now)
 		c.addTCPSiblingsLocked()
+		c.probeTypesLocked(now)
 		c.fillLocked(now)
 		if debugOn && now.Sub(c.lastDump) > 250*time.Millisecond {
 			c.lastDump = now
@@ -551,6 +576,9 @@ func (c *Client) nextDeadlineLocked(now time.Time) time.Duration {
 			if t := p.doomed.Add(lateGrace); t.Before(next) {
 				next = t
 			}
+		}
+		if p.typeProbeDue && p.typeProbeNext.After(now) && p.typeProbeNext.Before(next) {
+			next = p.typeProbeNext
 		}
 	}
 	// Discovery adds one candidate per pass: wake when the pace allows the next, or on a
@@ -668,6 +696,83 @@ func (p *path) onLoss(now time.Time) {
 		backoff := min(time.Duration(1<<min(p.consec-5, 4))*time.Second, 15*time.Second)
 		p.suspended = now.Add(backoff)
 		p.cwnd = 1
+	}
+}
+
+// switchToAAAA moves p from TXT to AAAA records, clearing the loss and probe state that belonged
+// to TXT. Used when TXT is refused, or when a silent-drop probe is answered with a valid AAAA
+// answer. Like the REFUSED fallback, this is one-way for the life of the path.
+func (p *path) switchToAAAA() {
+	p.qtype = typeAAAA
+	p.outN, p.outIdx, p.consec, p.suspended = 0, 0, 0, time.Time{}
+	p.lastTXTAnswer, p.txtTimeouts, p.typeProbeDue, p.typeProbing, p.typeProbeFails, p.typeProbeNext = time.Time{}, 0, false, false, 0, time.Time{}
+}
+
+// noteTXTAnswer clears the silent-drop suspicion after an authenticated TXT answer, timely or
+// late. lastTXTAnswer also marks the cut-off for the next run: only queries sent after it count.
+func (p *path) noteTXTAnswer(qtype uint16, now time.Time) {
+	if qtype == typeTXT && p.qtype == typeTXT {
+		p.lastTXTAnswer = now
+		p.txtTimeouts, p.typeProbeDue, p.typeProbeFails, p.typeProbeNext = 0, false, 0, time.Time{}
+	}
+}
+
+// probeFailed records a probe that timed out, or whose authenticated reply arrived only after
+// its deadline, and backs off before another.
+func (p *path) probeFailed(now time.Time) {
+	p.typeProbing = false
+	p.typeProbeFails++
+	p.typeProbeNext = now.Add(txtProbeBackoff(p.typeProbeFails))
+}
+
+// txtProbeBackoff is how long to wait after a failed AAAA probe before another may be sent:
+// exponential, so a path whose AAAA queries also go unanswered doesn't keep probing.
+func txtProbeBackoff(fails int) time.Duration {
+	return min(txtProbeBackoffMin<<min(max(fails-1, 0), 4), txtProbeBackoffMax)
+}
+
+// probeTypesLocked sends an AAAA probe on each TXT path whose consecutive silent timeouts reached
+// Config.TXTProbeAfter. Before a session exists the probe is a hello carried in AAAA records and
+// authenticated by the server's signature; on an established session it is an empty sealed query
+// with hold 0 and a fresh packet number, so the server answers at once and the reply authenticates
+// like any data answer. Only an authenticated reply that arrives before the deadline switches the
+// path; a probe that times out is handled as an ordinary loss.
+func (c *Client) probeTypesLocked(now time.Time) {
+	cs := c.sess
+	if cs == nil || cs.isClosed() {
+		return
+	}
+	for _, p := range c.paths {
+		if p.qtype != typeTXT || !p.typeProbeDue || p.typeProbing || p.inflight > 0 || now.Before(p.typeProbeNext) {
+			continue
+		}
+		if p.tcp != nil && !p.tcp.up.Load() {
+			continue
+		}
+		if c.liveQueriesLocked() >= c.cfg.MaxInflight || len(c.pending) >= maxPending {
+			return
+		}
+		p.typeProbeDue, p.typeProbing = false, true
+		timeout := p.rto()
+		if !cs.established || cs.session == nil {
+			payload := make([]byte, 2, 2+pubLen)
+			payload = append(payload, cs.eph.PublicKey().Bytes()...)
+			p.lastHello = now
+			if cs.firstHello.IsZero() {
+				cs.firstHello = now
+			}
+			c.sendLocked(p, &pendingQuery{p: p, sess: cs, hello: true, scout: true, typeProbe: true, qtype: typeAAAA}, payload, now, timeout)
+			continue
+		}
+		hdr := byte(p.sizeOK & 0x0F) // hold 0, current answer-size class
+		cs.mu.Lock()
+		pn, plain, _, _ := cs.build([]byte{hdr}, 0, now, 0)
+		payload := cs.seal.sealUp(cs.sid, pn, plain)
+		cs.mu.Unlock()
+		if cs.unanswered.IsZero() {
+			cs.unanswered = now
+		}
+		c.sendLocked(p, &pendingQuery{p: p, sess: cs, pn: pn, poll: true, scout: true, typeProbe: true, class: p.sizeOK, qtype: typeAAAA}, payload, now, timeout)
 	}
 }
 
@@ -876,7 +981,7 @@ func (c *Client) expireLocked(now time.Time) {
 		if q.errTC && trusted {
 			q.p.sizeTruncated(q.class, now) // answers this size get truncated here
 		}
-		c.failLocked(q, now, q.errRcode == rcodeRefused && trusted)
+		c.failLocked(q, now, q.errRcode == rcodeRefused && trusted, trusted && q.errRcode < 0)
 	}
 }
 
@@ -897,22 +1002,25 @@ func (c *Client) checkLivenessLocked(now time.Time) {
 	}
 }
 
-// failLocked handles a query that got no usable answer.
-func (c *Client) failLocked(q *pendingQuery, now time.Time, refused bool) {
+// failLocked handles a query that got no usable answer. refused is a trusted REFUSED answer;
+// silent is a trusted timeout that arrived with no answer at all.
+func (c *Client) failLocked(q *pendingQuery, now time.Time, refused, silent bool) {
 	p := q.p
 	p.inflight--
 	if q.probe {
 		p.probing = false
 		p.probeFails++
 	}
+	if q.typeProbe {
+		p.probeFailed(now)
+	}
 	// A promoted name length that then fails repeatedly goes back to the safe length for good.
 	if p.nameLen > c.cfg.SafeQName && p.consec >= 2 {
 		p.nameLen, p.probeFails = c.cfg.SafeQName, 2
 	}
-	if refused && p.qtype == typeTXT {
+	if refused && p.qtype == typeTXT && q.qtype == typeTXT {
 		// Some resolvers refuse TXT (seen in Iran): carry answers in AAAA records instead.
-		p.qtype = typeAAAA
-		p.outN, p.consec, p.suspended = 0, 0, time.Time{}
+		p.switchToAAAA()
 	} else {
 		if refused {
 			p.consec += 2
@@ -923,6 +1031,21 @@ func (c *Client) failLocked(q *pendingQuery, now time.Time, refused bool) {
 		// session would be presumed lost. The last usable one keeps probing at a window of 1.
 		if p.suspended.After(now) && !c.anyUsableLocked(now) {
 			p.suspended = time.Time{}
+		}
+		if q.qtype == typeTXT && p.qtype == typeTXT {
+			switch {
+			case silent && q.sent.After(p.lastTXTAnswer):
+				// Count only a query sent since the last authenticated TXT answer: with several
+				// queries in flight, scattered random loss makes several expire together even
+				// though others sent among them were answered.
+				p.txtTimeouts++
+				if p.txtTimeouts >= c.cfg.TXTProbeAfter {
+					p.typeProbeDue = true
+				}
+			case !silent && q.sent.After(p.lastTXTAnswer):
+				// A response (even an error) for a query of the current run broke the silence.
+				p.txtTimeouts, p.typeProbeDue = 0, false
+			}
 		}
 	}
 	if q.hello || q.sess == nil || q.sess.session == nil {
@@ -1008,7 +1131,7 @@ func (c *Client) pickPathLocked(now time.Time, exclude *path) *path {
 		if p == exclude {
 			continue
 		}
-		if !p.usable(now) || float64(p.inflight) >= p.cwnd || (!p.verified && p.inflight > 0) {
+		if !p.usable(now) || p.typeProbing || float64(p.inflight) >= p.cwnd || (!p.verified && p.inflight > 0) {
 			continue
 		}
 		rtt := p.rto()
@@ -1133,7 +1256,10 @@ func (c *Client) sendDataLocked(cs *clientSession, p *path, now time.Time, allow
 func (c *Client) sendLocked(p *path, q *pendingQuery, payload []byte, now time.Time, timeout time.Duration) {
 	q.txn = c.newTxnLocked()
 	q.errRcode = -1
-	msg := appendQuery(make([]byte, 0, 300), q.txn, payload, c.z, p.qtype, 1232)
+	if q.qtype == 0 {
+		q.qtype = p.qtype
+	}
+	msg := appendQuery(make([]byte, 0, 300), q.txn, payload, c.z, q.qtype, 1232)
 	end, err := skipName(msg, hdrLen)
 	if err != nil {
 		return
@@ -1202,7 +1328,7 @@ func (c *Client) onAnswer(msg []byte) {
 				cs.close(errors.New("soar: server lost the session"))
 				if !late {
 					delete(c.pending, a.txn)
-					c.failLocked(q, now, false)
+					c.failLocked(q, now, false, false)
 				}
 			}
 			return
@@ -1269,6 +1395,7 @@ func (c *Client) onAnswer(msg []byte) {
 		// before its answer. A path answering on time is left alone, since a late answer there
 		// may be a resolver's own retry, whose round trip the client can't measure.
 		p.onLate(q.sent, now.Sub(q.sent)-held)
+		p.noteTXTAnswer(q.qtype, now)
 		return
 	}
 	p.inflight--
@@ -1276,7 +1403,21 @@ func (c *Client) onAnswer(msg []byte) {
 		p.probing = false
 		p.nameLen = c.cfg.MaxQName
 	}
+	if q.typeProbe {
+		p.typeProbing = false
+	}
 	p.onSuccess(now, now.Sub(q.sent)-held, c.cfg.MaxPathWindow)
+	if q.typeProbe {
+		switch {
+		case !now.Before(q.deadline):
+			// The reply came after the probe's deadline but before expiry bookkeeping ran.
+			p.probeFailed(now)
+		case p.qtype == typeTXT:
+			p.switchToAAAA()
+		}
+	} else {
+		p.noteTXTAnswer(q.qtype, now)
+	}
 	p.sizeOutcome(q.class, false, now)
 }
 
@@ -1295,6 +1436,22 @@ func (c *Client) onHelloLocked(q *pendingQuery, reply []byte, now time.Time) {
 		// As with a late data answer: without the sample, a resolver slower than the first 1 s
 		// timeout probes with that timeout again, and discovery drops it before it can learn.
 		p.onLate(q.sent, now.Sub(q.sent))
+	}
+	if q.typeProbe {
+		switch {
+		case q.expired:
+			// Already counted as a failed probe by failLocked; onLate learned any RTT above.
+		case !now.Before(q.deadline):
+			// Authenticated but after the deadline, before expiry bookkeeping ran.
+			p.probeFailed(now)
+		default:
+			p.typeProbing = false
+			if p.qtype == typeTXT {
+				p.switchToAAAA()
+			}
+		}
+	} else {
+		p.noteTXTAnswer(q.qtype, now)
 	}
 	if cs.established {
 		return

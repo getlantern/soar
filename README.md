@@ -52,7 +52,8 @@ what censors and resolvers actually do (see [Benchmarks](#benchmarks)).
   - TCP/53 paths (RFC 7766 pipelining) for networks that intercept UDP/53.
   - Forged UDP answers are ignored: they can't authenticate, so the client keeps waiting for the
     real one.
-  - AAAA answers where a resolver refuses TXT.
+  - AAAA answers where a resolver refuses TXT, or silently drops it (confirmed by an
+    authenticated AAAA probe).
   - Discovery of working resolvers, vetted by the same authenticated handshake.
 - **Crypto.** X25519 ephemeral key exchange with the server's Ed25519 signature over the
   transcript (forward secret, server authenticated); per-direction ChaCha20-Poly1305 with the tag
